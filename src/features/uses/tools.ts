@@ -18,7 +18,7 @@ export interface ToolSection {
   items: Tool[];
 }
 
-export const updated = new Date("2026-10-04");
+export const updated = new Date("2026-12-04");
 
 export const sections: ToolSection[] = [
   {
@@ -27,7 +27,10 @@ export const sections: ToolSection[] = [
     items: [
       {
         label: "Agent",
-        values: [{ name: "Claude Code", href: "https://claude.com/claude-code" }],
+        values: [
+          { name: "Claude Code", href: "https://claude.com/claude-code" },
+          { name: "Cursor CLI", href: "https://cursor.com/cli" },
+        ],
         note: "Where most of my work starts these days, with my own skills and rules set up around it.",
       },
       {
@@ -37,8 +40,8 @@ export const sections: ToolSection[] = [
       },
       {
         label: "Voice",
-        values: [{ name: "Wispr Flow", href: "https://wisprflow.ai" }],
-        note: "Probably talking to Claude more than typing to it at this point.",
+        values: [{ name: "Hex", href: "https://hex.kitlangton.com" }],
+        note: "Probably talking to agents more than typing to them at this point.",
       },
     ],
   },
