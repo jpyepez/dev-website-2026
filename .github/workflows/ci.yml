@@ -45,3 +45,21 @@ jobs:
             playwright-report/
             test-results/
           retention-days: 14
+
+  # Runs every oracle, then the gap check over the code they own. oracle-gaps exits 0
+  # even when a law fails or a gap is left, so the step reads its verdict lines.
+  oracles:
+    name: oracles
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun run lint:oracles
+      - name: Oracles and gap check
+        shell: bash
+        run: |
+          bun run test:oracles 2>&1 | tee oracle-gaps.log
+          grep -q '^oracle-gaps: baseline all [0-9]* oracle files\? pass' oracle-gaps.log
+          grep -q '^oracle-gaps: done completed, 0 gaps, report' oracle-gaps.log
