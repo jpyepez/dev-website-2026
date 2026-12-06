@@ -16,12 +16,15 @@ export function noise(x: number, y: number, seed: number) {
   return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
 }
 
-// Each integer z reads an unrelated, far-away patch of the 2D noise.
+// Each integer z reads an unrelated patch of the 2D noise: the seed mixed with z as 32-bit
+// integers, so no float offset loses precision far out in time. z = 0 keeps the seed itself.
+const patch = (seed: number, zi: number) => (zi === 0 ? seed : seed ^ Math.imul(zi, 0x9e3779b1));
+
 export function noise3(x: number, y: number, z: number, seed: number) {
   const zi = Math.floor(z), zf = z - zi;
   const w = zf * zf * (3 - 2 * zf);
-  const a = noise(x, y + zi * 1013, seed);
-  const b = noise(x, y + (zi + 1) * 1013, seed);
+  const a = noise(x, y, patch(seed, zi));
+  const b = noise(x, y, patch(seed, zi + 1));
   // Blending two independent values shrinks their spread mid-way, which would make the
   // terrain flatten and re-sharpen on a loop. Rescale around the 0.5 mean to hold contrast.
   const lerp = a + (b - a) * w;
