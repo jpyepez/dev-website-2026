@@ -22,6 +22,7 @@ A split layout. The left column has the name, role and tagline, then the bio and
 | Glyph opacity | 0.12 + 0.6 × elevation |
 | Bands | 4 across the elevation range, each 0.15 wide, opacity 0.67 (+0.3) |
 | Terrain scale | 290 px per noise unit, 3 octaves of value noise |
+| Octaves | Octave n (from 0) adds 0.55 × 0.5ⁿ of the noise at 2.03ⁿ × the scale, seed 7 + n |
 | Pointer hill | Gaussian, radius 215px, height 0.50, follows at 0.14 per frame |
 | Drift | 0.60 speed → time advances 0.09 noise units/s along z, capped at 20 fps |
 | Click ripple | Strength 0.16, 210 px/s, wavelength 60px, fades over 1.8s, max 4 at once |
