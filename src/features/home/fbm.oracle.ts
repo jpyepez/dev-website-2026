@@ -25,8 +25,10 @@ The recipe: for every x, y, z in the drift domain and every n from 1 to 6, `fbm3
 `fbm3(x, y, z, 1)` is octave 1 alone (`docs/home-design.md`, "Octaves";
 decision by JP Yepez (GitHub jpyepez), 2026-12-06). Octave n is
 0.55·0.5ⁿ⁻¹ · `noise3`(2.03ⁿ⁻¹ x, 2.03ⁿ⁻¹ y, 2.03ⁿ⁻¹ z, 6 + n). The
-frequency compounds by repeated multiplication, so 2.03² is 2.03 × 2.03. If
-it breaks, the terrain's look changes: flatter, busier, or a different size
+law holds over real numbers, not one rounding order: the check allows
+1e-12 + 1e-13·max(|x|, |y|, |z|), so scaling the coordinates by 2.03 on each
+loop instead of compounding the frequency still passes (decision by JP Yepez
+(GitHub jpyepez), 2026-12-06). If it breaks, the terrain's look changes: flatter, busier, or a different size
 of hill.
 
 The default: for every x, y, z, `fbm3(x, y, z)` equals `fbm3(x, y, z, 3)`
@@ -35,7 +37,7 @@ The default: for every x, y, z, `fbm3(x, y, z)` equals `fbm3(x, y, z, 3)`
 Contrast holds: for every z in the drift domain, the spread of `fbm3` over a
 wide area is within 3% of its spread at z = 0, and its mean within 0.01 of
 the mean at z = 0 ("variance-corrected so contrast doesn't dip between time
-steps", `docs/home-design.md:31`). The edge is mid-step.
+steps", `docs/home-design.md:32`). The edge is mid-step.
 
 No jumps: for every step 0 < h ≤ 0.01 along x, y or z, `fbm3` changes by at
 most (3/√2)·Σ 0.55·0.5ᵒ·2.03ᵒ over its three octaves, 3.553 per unit: each
@@ -93,9 +95,25 @@ const coord = fc.oneof(
   { arbitrary: fc.double({ min: -1e8, max: 1e8, noNaN: true }), weight: 1 },
 );
 // The drift domain: |z| ≤ 1e8.
+// fc.double draws by bit pattern, so most draws sit near 0. Everyday times are drawn on a
+// grid of 2^-20 instead, so every fraction of a step is as likely as any other; far times
+// are drawn per range, so each order of magnitude up to 1e8 is reached.
+const everydayTime = fc
+  .tuple(fc.integer({ min: -100, max: 1000 }), fc.integer({ min: 0, max: 2 ** 20 - 1 }))
+  .map(
+    ([k, i]) => k + i / 2 ** 20,
+    (z) => {
+      if (typeof z !== "number") throw new Error("not a time");
+      const k = Math.floor(z), i = (z - k) * 2 ** 20;
+      if (k < -100 || k > 1000 || !Number.isInteger(i)) throw new Error("not on the everyday grid");
+      return [k, i] as [number, number];
+    },
+  );
 const driftTime = fc.oneof(
-  { arbitrary: fc.double({ min: -100, max: 1e6, noNaN: true }), weight: 4 },
-  { arbitrary: fc.double({ min: -1e8, max: 1e8, noNaN: true }), weight: 1 },
+  { arbitrary: everydayTime, weight: 3 },
+  { arbitrary: fc.double({ min: 1e3, max: 1e5, noNaN: true }), weight: 1 },
+  { arbitrary: fc.double({ min: 1e5, max: 1e8, noNaN: true }), weight: 2 },
+  { arbitrary: fc.double({ min: -1e8, max: -1e3, noNaN: true }), weight: 1 },
 );
 
 const value = (trace: ReadonlyArray<Observation>, checkpoint: string) =>
@@ -115,7 +133,7 @@ oracleProperty({
   owns: ["src/features/home/noise.ts#fbm3"],
   law: {
     statement:
-      "For every x, y and z with |x|, |y|, |z| ≤ 1e8, and every n from 1 to 6, fbm3(x, y, z, n) is fbm3(x, y, z, n − 1) plus octave n (octave 1 alone when n = 1), where octave n is 0.55·0.5ⁿ⁻¹ · noise3(2.03ⁿ⁻¹·x, 2.03ⁿ⁻¹·y, 2.03ⁿ⁻¹·z, 6 + n), to 1e-12.",
+      "For every x, y and z with |x|, |y|, |z| ≤ 1e8, and every n from 1 to 6, fbm3(x, y, z, n) is fbm3(x, y, z, n − 1) plus octave n (octave 1 alone when n = 1), where octave n is 0.55·0.5ⁿ⁻¹ · noise3(2.03ⁿ⁻¹·x, 2.03ⁿ⁻¹·y, 2.03ⁿ⁻¹·z, 6 + n), to 1e-12 + 1e-13·max(|x|, |y|, |z|), the rounding of 2.03ⁿ⁻¹ times a coordinate.",
     authority: 'docs/home-design.md, "Terrain values" ("3 octaves of value noise"; "Octaves"). ' + RECIPE_DECISION,
     limits: "Only whole octave counts 1 to 6. NaN and infinite inputs are not generated.",
   },
@@ -123,8 +141,7 @@ oracleProperty({
     arbitrary: fc.record({ x: coord, y: coord, z: driftTime, n: fc.integer({ min: 1, max: 6 }) }),
     runs: 150,
     fixedSeeds: [1],
-    states: ["octave 1", "the default's top octave"],
-    measured: ["past the default"],
+    states: ["octave 1", "the default's top octave", "past the default"],
     constructed: [
       { name: "octave 1", enters: ["octave 1"], build: (b): RecipeHistory => ({ ...b, n: 1 }) },
       {
@@ -132,6 +149,7 @@ oracleProperty({
         enters: ["the default's top octave"],
         build: (b): RecipeHistory => ({ ...b, n: DEFAULT_OCTAVES }),
       },
+      { name: "six octaves", enters: ["past the default"], build: (b): RecipeHistory => ({ ...b, n: 6 }) },
     ],
   },
   reached: (h: RecipePlan) =>
@@ -141,7 +159,12 @@ oracleProperty({
     const o = octave(h.n);
     return { ...h, ...o, at: [h.x * o.frequency, h.y * o.frequency, h.z * o.frequency] as const };
   },
-  model: (plan) => ({ weight: plan.weight, hasPrevious: plan.n > 1, tolerance: 1e-12 }),
+  // The tolerance covers rounding of 2.03ⁿ⁻¹ times a coordinate, in any order (decision, 2026-12-06).
+  model: (plan) => ({
+    weight: plan.weight,
+    hasPrevious: plan.n > 1,
+    tolerance: 1e-12 + 1e-13 * Math.max(Math.abs(plan.x), Math.abs(plan.y), Math.abs(plan.z)),
+  }),
   driver: (plan, observe) => {
     observe("fbm3", fbm3(plan.x, plan.y, plan.z, plan.n));
     if (plan.n > 1) observe("previous", fbm3(plan.x, plan.y, plan.z, plan.n - 1));
@@ -169,7 +192,12 @@ oracleProperty({
       name: "one octave too many",
       law: "recipe",
       history: { constructed: "the default's top octave" },
-      corrupt: nudge("fbm3", (v) => v + 0.1),
+      // fbm3 run with n + 1 octaves, as if the loop ran once more.
+      driver: (plan, observe) => {
+        observe("fbm3", fbm3(plan.x, plan.y, plan.z, plan.n + 1));
+        observe("previous", fbm3(plan.x, plan.y, plan.z, plan.n - 1));
+        observe("octave noise", noise3(plan.at[0], plan.at[1], plan.at[2], plan.seed));
+      },
     },
   ],
 });
@@ -210,7 +238,10 @@ oracleProperty({
       name: "a default of four octaves",
       law: "default octaves",
       history: { fixed: "the terrain's first cell" },
-      corrupt: nudge("default", (v) => v + 0.01),
+      driver: (p, observe) => {
+        observe("default", fbm3(p.x, p.y, p.z, DEFAULT_OCTAVES + 1));
+        observe("three octaves", fbm3(p.x, p.y, p.z, DEFAULT_OCTAVES));
+      },
     },
   ],
 });
@@ -247,17 +278,24 @@ oracleProperty({
     statement:
       "For every z with |z| ≤ 1e8, the standard deviation of fbm3(·, ·, z) over the fixed points is within 3% of that at z = 0, and its mean is within 0.01 of the mean at z = 0.",
     authority:
-      "docs/home-design.md:31 (\"variance-corrected so contrast doesn't dip between time steps\"). Decision by JP Yepez (GitHub jpyepez), 2026-12-06: 3% and 0.01, over the drift domain.",
+      "docs/home-design.md:32 (\"variance-corrected so contrast doesn't dip between time steps\"). Decision by JP Yepez (GitHub jpyepez), 2026-12-06: 3% and 0.01, over the drift domain.",
     limits: "Judged over 40,000 fixed points across ±2000, not the whole plane.",
   },
   histories: {
     arbitrary: fc.record({ z: driftTime }),
     runs: 20,
     fixedSeeds: [1],
-    states: ["mid-step"],
-    constructed: [{ name: "mid-step", enters: ["mid-step"], build: (b): { z: number } => ({ z: Math.floor(b.z % 1000) + 0.5 }) }],
+    states: ["mid-step", "every octave mid-step"],
+    constructed: [
+      { name: "mid-step", enters: ["mid-step"], build: (b): { z: number } => ({ z: Math.floor(Math.abs(b.z) % 1000) + 0.5 }) },
+      // z, 2.03z and 4.1209z all sit within 0.006 of mid-step: every octave blends half and half.
+      { name: "every octave mid-step", enters: ["every octave mid-step"], build: (): { z: number } => ({ z: 2783.495 }) },
+    ],
   },
-  reached: (p: { z: number }) => (midStep(p.z) ? ["mid-step"] : []),
+  reached: (p: { z: number }) => [
+    ...(midStep(p.z) ? ["mid-step"] : []),
+    ...([0, 1, 2].every((o) => midStep(p.z * 2.03 ** o)) ? ["every octave mid-step"] : []),
+  ],
   model: () => ({ sdTolerance: 0.03, meanTolerance: 0.01 }),
   driver: (p, observe) => {
     observe("spread", spread(p.z));
@@ -298,11 +336,16 @@ oracleProperty({
 type Axis = "x" | "y" | "z";
 type StepHistory = { x: number; y: number; z: number; h: number; axis: Axis };
 
-const step = fc.double({ min: 0, max: 0.01, minExcluded: true, noNaN: true });
+// Frame-sized steps most of the time, steps far below a pixel otherwise.
+const step = fc.oneof(
+  { arbitrary: fc.double({ min: 1e-4, max: 0.01, noNaN: true }), weight: 3 },
+  { arbitrary: fc.double({ min: 1e-12, max: 1e-4, noNaN: true }), weight: 1 },
+);
 const moved = (p: StepHistory) => ({ ...p, [p.axis]: p[p.axis] + p.h });
+// A step of 2^-13 centred on an integer from 1 to 1000, so a z lands on the everyday-time grid.
 const across = (b: StepHistory, axis: Axis): StepHistory => {
-  const h = Math.max(b.h, 1e-4);
-  return { ...b, axis, h, [axis]: Math.round(b[axis] % 1000) - h / 2 };
+  const h = 2 ** -13;
+  return { ...b, axis, h, [axis]: Math.max(1, Math.round(Math.abs(b[axis]) % 1000)) - h / 2 };
 };
 
 oracleProperty({
@@ -311,7 +354,7 @@ oracleProperty({
   law: {
     statement:
       "For every x, y and z with |x|, |y|, |z| ≤ 1e8, and every step 0 < h ≤ 0.01 along x, y or z, fbm3 changes by at most (3/√2)·Σ 0.55·0.5ᵒ·2.03ᵒ over three octaves (3.553) times h, where h is the step that coordinate really takes.",
-    authority: 'docs/home-design.md:31 ("changes shape in place instead of sliding"). ' + RECIPE_DECISION + " The bound is 3.553 per unit.",
+    authority: 'docs/home-design.md:32 ("changes shape in place instead of sliding"). ' + RECIPE_DECISION + " The bound is 3.553 per unit.",
     limits: "NaN and infinite inputs are not generated. 1e-12 of slack covers rounding.",
   },
   histories: {
@@ -322,6 +365,7 @@ oracleProperty({
     constructed: [
       { name: "across an integer z", enters: ["crosses an integer"], build: (b): StepHistory => across(b, "z") },
       { name: "across an integer x", enters: ["crosses an integer"], build: (b): StepHistory => across(b, "x") },
+      { name: "across an integer y", enters: ["crosses an integer"], build: (b): StepHistory => across(b, "y") },
     ],
   },
   reached: (p: StepHistory) => (Math.floor(p[p.axis]) !== Math.floor(moved(p)[p.axis]) ? ["crosses an integer"] : []),
