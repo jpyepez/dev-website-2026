@@ -18,8 +18,9 @@ a smaller spread than either, so the picture goes about 30% flatter halfway
 between steps, then sharpens again. The unit test looks only at z = 0, where
 the blend has no effect, so it passes with or without the correction.
 
-Three parts make the drift. The patch: each integer z reads its own slice of
-the 2D noise, far from the others. The blend: between two integer z values,
+Three parts make the drift. The patch: each integer z reads the 2D noise on
+its own seed, the seed mixed with z as 32-bit integers (z = 0 keeps the seed
+itself). The blend: between two integer z values,
 `noise3` eases from one patch to the next. The correction: the blend is
 rescaled around 0.5, so its spread stays the spread of one patch.
 
@@ -36,7 +37,7 @@ breaks, the terrain jumps the moment drift starts.
 No jumps: for every finite x and y, every z and seed in the drift domain,
 and every step 0 < h ≤ 0.01 along x, y or z, `noise3` changes by at most
 (3/√2)·h ("the terrain changes shape in place instead of sliding",
-`docs/home-design.md:31`; "value noise", `docs/home-design.md:24`). That is
+`docs/home-design.md:32`; "value noise", `docs/home-design.md:24`). That is
 the steepest the corrected blend of value noise can go: the 2D noise moves at
 most 1.5 per unit, and the correction scales by at most √2. The edges are an
 integer z, where the patch changes, and an integer x or y, where the grid
@@ -46,7 +47,7 @@ shows a seam along a cell edge.
 Contrast holds: for every seed and z in the drift domain, the spread of `noise3` over a
 wide area is within 3% of the spread of `noise`, and its mean is within 0.01
 of 0.5 ("variance-corrected so contrast doesn't dip between time steps",
-`docs/home-design.md:31`). The edge is mid-step, where a plain blend dips most.
+`docs/home-design.md:32`). The edge is mid-step, where a plain blend dips most.
 
 Same input, same output, and no throw: `noise3` is a pure function of its
 four numbers, and for finite x and y in the drift domain it returns a
@@ -61,13 +62,16 @@ with the whole drift domain (and, for x and y, the whole finite double
 range), and build steps that cross an integer z and that sit mid-step.
 
 Limits: NaN and the infinities are not generated; `noise3` returns NaN for
-them. Beyond the drift domain, the hash loses its low bits: contrast fades
-past |z| ≈ 1e9 or seeds near 2^36, and `noise3` returns NaN from
-|z| ≈ 1.78e305. The 40,000 points are fixed, so contrast is judged over that
+them. Seeds past 32-bit integers are outside the drift domain: the hash loses
+its low bits there, and contrast fades from seeds near 2^36. The 40,000 points are fixed, so contrast is judged over that
 sample, not over the whole plane. `noise3` may return values outside 0..1
 (about −0.21 to 1.21): decision by JP Yepez (GitHub jpyepez), 2026-12-06,
-since `terrain.ts` scales and clamps elevation. Nothing here checks that two neighbouring patches are
-unrelated, or that `noise` and `fbm3` keep their own promises.
+since `terrain.ts` scales and clamps elevation. The no-jumps bound is the
+steepest any corrected blend can go, so a steeper easing between patches than
+the current one can still pass: the easing curve itself is not a law
+(decision by JP Yepez (GitHub jpyepez), 2026-12-06). Nothing here checks
+that two neighbouring patches are unrelated, or that `noise` keeps its own
+promises.
 */
 import fc from "fast-check";
 import { oracleProperty, pass, violation } from "@tanstack/oracles";
@@ -92,9 +96,25 @@ const seed = fc.oneof(
   { arbitrary: anyFinite, weight: 1 },
 );
 // The drift domain: |z| ≤ 1e8 and 32-bit integer seeds (decision, 2026-12-06).
+// fc.double draws by bit pattern, so most draws sit near 0. Everyday times are drawn on a
+// grid of 2^-20 instead, so every fraction of a step is as likely as any other; far times
+// are drawn per range, so each order of magnitude up to 1e8 is reached.
+const everydayTime = fc
+  .tuple(fc.integer({ min: -100, max: 1000 }), fc.integer({ min: 0, max: 2 ** 20 - 1 }))
+  .map(
+    ([k, i]) => k + i / 2 ** 20,
+    (z) => {
+      if (typeof z !== "number") throw new Error("not a time");
+      const k = Math.floor(z), i = (z - k) * 2 ** 20;
+      if (k < -100 || k > 1000 || !Number.isInteger(i)) throw new Error("not on the everyday grid");
+      return [k, i] as [number, number];
+    },
+  );
 const driftTime = fc.oneof(
-  { arbitrary: fc.double({ min: -100, max: 1e6, noNaN: true }), weight: 4 },
-  { arbitrary: fc.double({ min: -1e8, max: 1e8, noNaN: true }), weight: 1 },
+  { arbitrary: everydayTime, weight: 3 },
+  { arbitrary: fc.double({ min: 1e3, max: 1e5, noNaN: true }), weight: 1 },
+  { arbitrary: fc.double({ min: 1e5, max: 1e8, noNaN: true }), weight: 2 },
+  { arbitrary: fc.double({ min: -1e8, max: -1e3, noNaN: true }), weight: 1 },
 );
 const driftSeed = fc.oneof(
   { arbitrary: fc.integer({ min: 0, max: 100 }), weight: 3 },
@@ -120,7 +140,7 @@ oracleProperty({
   law: {
     statement:
       "For every finite x and y, every seed, and z = 0 or -0, noise3(x, y, z, seed) equals noise(x, y, seed) to 1e-12.",
-    authority: "src/features/home/noise.ts:1-2; src/features/home/noise.test.ts:8",
+    authority: "src/features/home/noise.ts:1-2; src/features/home/noise.test.ts:9",
     limits: "NaN and infinite inputs are not generated.",
   },
   histories: {
@@ -165,14 +185,19 @@ oracleProperty({
 type Axis = "x" | "y" | "z";
 type StepHistory = { x: number; y: number; seed: number; z: number; h: number; axis: Axis };
 
-const step = fc.double({ min: 0, max: 0.01, minExcluded: true, noNaN: true });
+// Frame-sized steps most of the time, steps far below a pixel otherwise.
+const step = fc.oneof(
+  { arbitrary: fc.double({ min: 1e-4, max: 0.01, noNaN: true }), weight: 3 },
+  { arbitrary: fc.double({ min: 1e-12, max: 1e-4, noNaN: true }), weight: 1 },
+);
 const moved = (p: StepHistory) => ({ ...p, [p.axis]: p[p.axis] + p.h });
 const crosses = (p: StepHistory) => Math.floor(p[p.axis]) !== Math.floor(moved(p)[p.axis]);
 const midStep = (z: number) => Math.abs(z - Math.floor(z) - 0.5) <= 0.1;
 // Lands the step across the integer nearest v, an edge of a grid cell (x, y) or a patch (z).
+// A step of 2^-13 centred on an integer from 1 to 1000, so a z lands on the everyday-time grid.
 const across = (b: StepHistory, axis: Axis): StepHistory => {
-  const h = Math.max(b.h, 1e-4);
-  return { ...b, axis, h, [axis]: Math.round(b[axis] % 1000) - h / 2 };
+  const h = 2 ** -13;
+  return { ...b, axis, h, [axis]: Math.max(1, Math.round(Math.abs(b[axis]) % 1000)) - h / 2 };
 };
 
 oracleProperty({
@@ -182,31 +207,39 @@ oracleProperty({
     statement:
       "For every finite x and y, every z with |z| ≤ 1e8, every 32-bit integer seed, and every step 0 < h ≤ 0.01 along x, y or z, noise3 changes by at most (3/√2)·h, where h is the step that coordinate really takes.",
     authority:
-      "docs/home-design.md:31 (\"changes shape in place instead of sliding\") and docs/home-design.md:24 (\"value noise\"). Decision by JP Yepez (GitHub jpyepez), 2026-12-06: the bound is 3/√2 per unit, along x, y and z. " + DOMAIN_DECISION,
-    limits: "NaN and infinite inputs are not generated. 1e-12 of slack covers rounding. Beyond |z| ≈ 1.78e305, noise3 returns NaN.",
+      "docs/home-design.md:32 (\"changes shape in place instead of sliding\") and docs/home-design.md:24 (\"value noise\"). Decision by JP Yepez (GitHub jpyepez), 2026-12-06: the bound is 3/√2 per unit, along x, y and z. " + DOMAIN_DECISION,
+    limits: "NaN and infinite inputs are not generated. 1e-12 of slack covers rounding.",
   },
   histories: {
     arbitrary: fc.record({ x: coord, y: coord, seed: driftSeed, z: driftTime, h: step, axis: fc.constantFrom<Axis>("x", "y", "z") }),
     runs: 150,
     fixedSeeds: [1],
-    states: ["crosses a patch edge", "crosses a cell edge in x", "crosses a cell edge in y", "mid-step"],
+    states: ["crosses a patch edge", "crosses a cell edge in x", "crosses a cell edge in y", "mid-step", "far z"],
+    // A step in y at z = 3e7 that moved noise3 1254 times the bound (review, 2026-12-06).
+    fixed: [{ name: "far z, a step along y", history: { x: 9.59, y: 9.190000534, z: 30000000.5, h: 1e-9, axis: "y", seed: 7 } }],
     constructed: [
       { name: "across an integer z", enters: ["crosses a patch edge"], build: (b): StepHistory => across(b, "z") },
       {
         name: "mid-step",
         enters: ["mid-step"],
         build: (b): StepHistory => {
-          const h = Math.max(b.h, 1e-4);
-          return { ...b, axis: "z", h, z: Math.floor(b.z % 1000) + 0.5 - h / 2 };
+          const h = 2 ** -13;
+          return { ...b, axis: "z", h, z: Math.floor(Math.abs(b.z) % 1000) + 0.5 - h / 2 };
         },
       },
       { name: "across a cell edge in x", enters: ["crosses a cell edge in x"], build: (b): StepHistory => across(b, "x") },
       { name: "across a cell edge in y", enters: ["crosses a cell edge in y"], build: (b): StepHistory => across(b, "y") },
+      {
+        name: "far z, a step along y",
+        enters: ["far z"],
+        build: (b): StepHistory => ({ ...b, axis: "y", h: 1e-9, z: 3e7 + Math.floor(Math.abs(b.z) % 1000) + 0.5 }),
+      },
     ],
   },
   reached: (p: StepHistory) => [
     ...(crosses(p) ? [p.axis === "z" ? "crosses a patch edge" : `crosses a cell edge in ${p.axis}`] : []),
     ...(p.axis === "z" && midStep(p.z) ? ["mid-step"] : []),
+    ...(Math.abs(p.z) >= 1e5 ? ["far z"] : []),
   ],
   // The steepest change a corrected blend of value noise allows, over the step the coordinate really takes.
   model: (p) => ({ bound: STEEPEST * (moved(p)[p.axis] - p[p.axis]) + 1e-12 }),
@@ -272,8 +305,8 @@ oracleProperty({
     statement:
       "For every 32-bit integer seed and every z with |z| ≤ 1e8, the standard deviation of noise3(·, ·, z, seed) over the fixed points is within 3% of that of noise(·, ·, seed), and its mean is within 0.01 of 0.5.",
     authority:
-      "docs/home-design.md:31 (\"variance-corrected so contrast doesn't dip between time steps\"); src/features/home/noise.ts:25-26. Decision by JP Yepez (GitHub jpyepez), 2026-12-06: 3% and 0.01. " + DOMAIN_DECISION,
-    limits: "Judged over 40,000 fixed points across ±2000, not the whole plane. Contrast fades past |z| ≈ 1e9 and seeds near 2^36, where the hash loses its low bits.",
+      "docs/home-design.md:32 (\"variance-corrected so contrast doesn't dip between time steps\"); src/features/home/noise.ts:25-26. Decision by JP Yepez (GitHub jpyepez), 2026-12-06: 3% and 0.01. " + DOMAIN_DECISION,
+    limits: "Judged over 40,000 fixed points across ±2000, not the whole plane. Contrast fades for seeds near 2^36, outside the drift domain, where the hash loses its low bits.",
   },
   histories: {
     arbitrary: fc.record({ seed: driftSeed, z: driftTime }),
@@ -284,7 +317,7 @@ oracleProperty({
       {
         name: "mid-step",
         enters: ["mid-step"],
-        build: (b): ContrastHistory => ({ ...b, z: Math.floor(b.z % 1000) + 0.5 }),
+        build: (b): ContrastHistory => ({ ...b, z: Math.floor(Math.abs(b.z) % 1000) + 0.5 }),
       },
     ],
   },
@@ -394,7 +427,7 @@ oracleProperty({
     statement:
       "For every finite x and y, every z with |z| ≤ 1e8, and every 32-bit integer seed, noise3(x, y, z, seed) returns a finite number and does not throw.",
     authority: "Standard no-throw law: noise3's contract returns a number. " + DOMAIN_DECISION,
-    limits: "NaN and infinite inputs are not generated; noise3 returns NaN for them, and from |z| ≈ 1.78e305.",
+    limits: "NaN and infinite inputs are not generated; noise3 returns NaN for them.",
   },
   histories: {
     arbitrary: fc.record({ x: coord, y: coord, z: driftTime, seed: driftSeed }),
